@@ -15,8 +15,9 @@ toolchain), and the toolchain has no yasm. Instead:
     objects.txt the .c and .asm files that go into libavcodec.a and libavutil.a (the same objects
     "make libavcodec/libavcodec.a libavutil/libavutil.a" builds for this configuration).
   - build_all.py takes the files from an FFmpeg checkout at tag n2.8.22 (cloned into local/ once), assembles the .asm
-    files here with yasm 1.3.0 (on Windows always the official yasm-1.3.0-win64.exe, downloaded once into local/,
-    SHA-256 checked; elsewhere the yasm on PATH) into ELF objects, and scripts/build_qnx.py compiles the .c files with qcc and puts
+    files here with yasm 1.3.0 (on Windows the official yasm-1.3.0-win64.exe, downloaded once into local/, SHA-256
+    checked, with a fallback to the yasm on PATH when it cannot start for lack of msvcr100.dll; elsewhere the yasm on
+    PATH) into ELF objects, and scripts/build_qnx.py compiles the .c files with qcc and puts
     everything into libavcodec.a and libavutil.a.
 
 FFmpeg is LGPL 2.1 or later; with these options no GPL or non-free parts are enabled.
@@ -152,24 +153,39 @@ def checkout():
     return path
 
 
+def yasm_version(exe):
+    """`exe --version` output, or "" when the program cannot start (missing DLL, not found, ...)."""
+    try:
+        return subprocess.run([exe, "--version"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL).stdout.decode(errors="replace")
+    except OSError:
+        return ""
+
+
 def yasm():
-    """yasm 1.3.0: on Windows always the official release binary (downloaded once, SHA-256 checked), never one that
-    happens to be on PATH (GitHub's Windows runners have Strawberry Perl's); elsewhere the one on PATH."""
-    if os.name != "nt":
-        found = shutil.which("yasm")
-        version = subprocess.run([found, "--version"], stdout=subprocess.PIPE).stdout.decode(errors="replace") \
-            if found else ""
-        if not version.startswith("yasm 1.3.0"):
-            raise SystemExit("yasm 1.3.0 not found (install it, e.g. apt install yasm)")
-        return found
-    exe = ROOT / "local" / "yasm-1.3.0-win64.exe"
-    if not exe.exists():
-        exe.parent.mkdir(exist_ok=True)
-        print("downloading", YASM_URL, flush=True)
-        urllib.request.urlretrieve(YASM_URL, exe)
-    if hashlib.sha256(exe.read_bytes()).hexdigest() != YASM_SHA256:
-        raise SystemExit("yasm: SHA-256 mismatch (%s)" % exe)
-    return str(exe)
+    """yasm 1.3.0 to assemble FFmpeg's .asm files.
+
+    Windows: prefer the official yasm-1.3.0-win64.exe (downloaded once, SHA-256 checked). That build links against
+    msvcr100.dll (Visual C++ 2010), which GitHub's Windows runners do not have, so it cannot even start there (exit
+    0xC0000135). In that case fall back to a yasm 1.3.0 on PATH (Strawberry Perl's on the runners); both are yasm
+    1.3.0, so the assembled objects are identical. Elsewhere: the yasm 1.3.0 on PATH."""
+    if os.name == "nt":
+        exe = ROOT / "local" / "yasm-1.3.0-win64.exe"
+        if not exe.exists():
+            exe.parent.mkdir(exist_ok=True)
+            print("downloading", YASM_URL, flush=True)
+            urllib.request.urlretrieve(YASM_URL, exe)
+        if hashlib.sha256(exe.read_bytes()).hexdigest() != YASM_SHA256:
+            raise SystemExit("yasm: SHA-256 mismatch (%s)" % exe)
+        if yasm_version(str(exe)).startswith("yasm 1.3.0"):
+            return str(exe)
+        print("the pinned yasm cannot start (msvcr100.dll missing?); trying yasm on PATH", flush=True)
+    found = shutil.which("yasm")
+    version = yasm_version(found) if found else ""
+    if not version.startswith("yasm 1.3.0"):
+        raise SystemExit("no usable yasm 1.3.0 (install it, or on Windows put msvcr100.dll next to "
+                         "yasm-1.3.0-win64.exe in local/)")
+    return found
 
 
 def add_ffmpeg(archive):
