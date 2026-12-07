@@ -80,16 +80,20 @@ T = {
     'intro': ('Laptop per Ethernet (ENET) mit dem Auto verbinden, Zuendung an, IP und root-Passwort eingeben.',
               'Connect the laptop to the car via Ethernet (ENET), ignition on, enter IP and root password.'),
     'confirm_uninstall': ('Android Auto wirklich vom NBT entfernen?', 'Really remove Android Auto from the NBT?'),
-    'done_install': ('Fertig. Jetzt das iDrive neu starten (Ein/Aus-Knopf ca. 30 s halten). Danach: ConnectedDrive -> '
-                     'CarPlay / Android Auto.',
-                     'Done. Now restart iDrive (hold the power button for about 30 s). Then: ConnectedDrive -> '
-                     'CarPlay / Android Auto.'),
+    'done_install': ('Fertig. Jetzt das iDrive neu starten (Knopf "Head Unit neu starten" oder Ein/Aus-Knopf ca. 30 s '
+                     'halten). Danach: ConnectedDrive -> CarPlay / Android Auto.',
+                     'Done. Now restart iDrive (the "Reboot head unit" button, or hold the power button for about '
+                     '30 s). Then: ConnectedDrive -> CarPlay / Android Auto.'),
     'done_uninstall': ('Entfernt. Nach dem naechsten iDrive-Neustart ist der Menuepunkt weg.',
                        'Removed. The menu entry is gone after the next iDrive restart.'),
     'busy': ('Bitte warten ...', 'Please wait ...'),
     'rebooting': ('Starte die Head Unit neu (nbt_reset ueber das Gateway) ...',
                   'Rebooting the head unit (nbt_reset through the gateway) ...'),
     'rebooted': ('Die Head Unit startet neu.', 'The head unit is rebooting.'),
+    'reboot': ('Head Unit neu starten', 'Reboot head unit'),
+    'confirm_reboot': ('Head Unit wirklich neu starten?', 'Really reboot the head unit?'),
+    'reboot_via_gateway': ('Sende den Reset ueber das Gateway %s (direkt vom Laptop) ...',
+                           'Sending the reset through the gateway %s (directly from the laptop) ...'),
     'gateway_found': ('Gateway des Autos gefunden und gespeichert (fuer "System neu starten"): %s',
                       'Found and stored the gateway of the car (for "Restart system"): %s'),
     'gateway_missing': ('Gateway des Autos nicht gefunden: "System neu starten" auf der Seite geht erst, wenn seine '
@@ -98,7 +102,7 @@ T = {
                         'The gateway of the car was not found: "Restart system" on the page only works once its IP '
                         'address is set. Enter it in the "Gateway" field above (shown e.g. by ISTA or E-Sys) and '
                         'install again.'),
-    'gateway': ('Gateway (fuer "System neu starten")', 'Gateway (for "Restart system")'),
+    'gateway': ('Gateway (fuer Neustart / "System neu starten")', 'Gateway (for reboot / "Restart system")'),
     'gateway_search': ('Suchen', 'Search'),
     'gateway_searching': ('Suche das Gateway des Autos ...', 'Searching for the gateway of the car ...'),
     'gateway_search_found': ('Gateway gefunden: %s', 'Gateway found: %s'),
@@ -392,11 +396,79 @@ def save_logs(nbt, log, target_zip, root=''):
     log('%d files saved: %s' % (count, target_zip))
 
 
-def reboot(nbt, log):
-    """Reboot the head unit as the page's "Restart system" does: nbt_reset (UDS 11 01 through the car's gateway, the
-    address from the package's gateway file). QNX's "shutdown -S reboot" crashed the HMI instead (car 2026-11-30).
-    The SSH connection ends with the reboot, so a closed channel counts as done; an exit code as failure (127 no
-    nbt_reset, 1 gateway not reachable, 2 reset refused, 3 no answer)."""
+def _enet_source(nbt_host):
+    """Local 169.254.x.x address the ENET cable uses (None if the route points elsewhere, e.g. a VPN): the direct reset
+    has to leave through the adapter that goes to the car, not e.g. Wi-Fi."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect((nbt_host, 9))             # no packet is sent: only picks the interface towards the car
+        ip = probe.getsockname()[0]
+        probe.close()
+        return ip
+    except OSError:
+        return None
+
+
+def _recv_exact(sock, n, deadline):
+    data = b''
+    while len(data) < n:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ConnectionError('timeout')
+        sock.settimeout(remaining)
+        try:
+            chunk = sock.recv(n - len(data))
+        except socket.timeout:
+            raise ConnectionError('timeout')
+        if not chunk:
+            raise ConnectionError('the gateway closed the connection')
+        data += chunk
+    return data
+
+
+def reset_from_laptop(gateway, source, log, kind=1, timeout=5.0):
+    """UDS 11 01 (hardReset) for ECU 0x63 (head unit) through the gateway's HSFZ port 6801, sent straight from the
+    laptop. The same request as scripts/nbt_reset.py: works without SSH and before the package is installed."""
+    log(tr('reboot_via_gateway') % gateway)
+    try:
+        sock = socket.create_connection((gateway, 6801), timeout=timeout,
+                                        source_address=(source, 0) if source else None)
+    except OSError as exc:
+        raise InstallError('cannot reach the gateway %s: %s' % (gateway, exc))
+    try:
+        payload = bytes([0xF4, 0x63, 0x11, kind])
+        sock.sendall(struct.pack('>IH', len(payload), 0x0001) + payload)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                hdr = _recv_exact(sock, 6, deadline)
+                length = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]
+                ctrl = (hdr[4] << 8) | hdr[5]
+                body = _recv_exact(sock, length, deadline)
+            except ConnectionError:
+                break
+            if ctrl == 0x0002:                    # the gateway's ack of our request
+                continue
+            uds = body[2:]
+            if uds[:2] == bytes([0x51, kind]):
+                log('the head unit accepted the reset, it is rebooting now')
+                return
+            if len(uds) >= 3 and uds[0] == 0x7F and uds[1] == 0x11:
+                if uds[2] == 0x78:                # responsePending: wait longer
+                    deadline = time.monotonic() + timeout
+                    continue
+                raise InstallError('the head unit refused the reset (7F 11 %02X)' % uds[2])
+            raise InstallError('unexpected answer from the gateway: %s' % uds.hex(' '))
+        raise InstallError('no answer from the gateway')
+    finally:
+        sock.close()
+
+
+def ssh_reset(nbt, log):
+    """Reboot through nbt_reset on the head unit (as the page's "Restart system" does: UDS 11 01 through the gateway,
+    which nbt_reset finds itself when no address is stored). QNX's "shutdown -S reboot" crashed the HMI instead
+    (car 2026-11-30). The SSH connection ends with the reboot, so a closed channel counts as done; an exit code as
+    failure (127 no nbt_reset, 1 gateway not reachable, 2 reset refused, 3 no answer)."""
     log(tr('rebooting'))
     transport = nbt.client.get_transport()
     channel = transport.open_session(timeout=20)
@@ -414,6 +486,24 @@ def reboot(nbt, log):
         if channel.closed or not transport.is_active():
             break
         time.sleep(0.1)
+
+
+def reboot(nbt, log, gateway='', host=DEFAULT_HOST):
+    """Reboot the head unit. Preferred: the reset straight from the laptop through the gateway (no SSH, no installed
+    package; the gateway is searched when not given). Without a gateway, nbt_reset on the head unit over SSH finds the
+    gateway itself. nbt may be None when only the direct reset is available."""
+    if not gateway:
+        gateway = find_gateway(host)
+        if gateway:
+            log(tr('gateway_search_found') % gateway)
+        else:
+            log(tr('gateway_search_none'))
+    if gateway:
+        reset_from_laptop(gateway, _enet_source(host), log)
+    else:
+        if nbt is None:
+            raise InstallError(tr('gateway_missing'))
+        ssh_reset(nbt, log)
     log(tr('rebooted'))
 
 
@@ -442,7 +532,7 @@ def run_cli(args):
         elif args.cli == 'install':
             install(nbt, print, args.root, force=args.force, gateway=checked_gateway(args.gateway))
         elif args.cli == 'reboot':
-            reboot(nbt, print)
+            reboot(nbt, print, gateway=checked_gateway(args.gateway), host=args.host)
         else:
             uninstall(nbt, print, args.root)
     finally:
@@ -569,8 +659,52 @@ def run_gui(args):
         if target:
             start('logs', target)
 
+    def do_reboot():
+        if not messagebox.askyesno(APP_NAME, tr('confirm_reboot')):
+            return
+        try:
+            port = int(fields['port'].get())
+        except ValueError:
+            messagebox.showerror(tr('error'), 'Port?')
+            return
+        host, user, password = fields['host'].get().strip(), fields['user'].get().strip(), fields['password'].get()
+        try:
+            gateway = checked_gateway(fields['gateway'].get())
+        except InstallError as exc:
+            messagebox.showerror(tr('error'), str(exc))
+            return
+        for widget in widgets:
+            widget.configure(state='disabled')
+        log('--- ' + time.strftime('%H:%M:%S') + ' ' + tr('busy'))
+
+        def work():
+            nbt = None
+            try:
+                gw = gateway or find_gateway(host)
+                if gw:
+                    if not gateway:
+                        log(tr('gateway_search_found') % gw)
+                    reset_from_laptop(gw, _enet_source(host), log)
+                else:
+                    log(tr('gateway_search_none'))
+                    if paramiko is None:
+                        raise InstallError(tr('no_paramiko'))
+                    nbt = Nbt(host, port, user, password=password or None, key_file=args.key, log=log)
+                    ssh_reset(nbt, log)
+                log(tr('rebooted'))
+            except InstallError as exc:
+                log('%s: %s' % (tr('error'), exc))
+            except Exception as exc:
+                log('%s: %s: %s' % (tr('error'), type(exc).__name__, exc))
+            finally:
+                if nbt:
+                    nbt.close()
+                messages.put('\0done')
+
+        threading.Thread(target=work, daemon=True).start()
+
     for column, (key, command) in enumerate([('install', lambda: start('install')), ('uninstall', do_uninstall),
-                                             ('logs', do_logs)]):
+                                             ('logs', do_logs), ('reboot', do_reboot)]):
         button = ttk.Button(buttons, text=tr(key), command=command)
         button.grid(row=0, column=column, padx=(0, 8))
         widgets.append(button)
@@ -593,8 +727,8 @@ def main():
     parser.add_argument('--user', default='root')
     parser.add_argument('--output', help='logs: target zip file')
     parser.add_argument('--force', action='store_true', help='install: write every file, also the unchanged ones')
-    parser.add_argument('--gateway', default='', help='install: IP address of the car\'s gateway for "Restart system" '
-                                                      '(default: searched)')
+    parser.add_argument('--gateway', default='', help='install / reboot: IP address of the car\'s gateway for '
+                                                      '"Restart system" / the reboot (default: searched)')
     # development only: key login and installing below a test directory (e.g. in a QNX build VM)
     parser.add_argument('--key', help=argparse.SUPPRESS)
     parser.add_argument('--root', default='', help=argparse.SUPPRESS)

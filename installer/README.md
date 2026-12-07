@@ -24,11 +24,12 @@ Unlocking SSH changes the head unit's configuration. Like everything here, you d
    - Windows: `NBT-AndroidAuto-Installer.exe`
    - macOS: `NBT-AndroidAuto-Installer.app`; the first time open it with right-click → Open (the app is not signed).
 3. Enter the IP address and the password, click **Install / Update**. The **Gateway** field (for **Restart system** on
-   the iDrive page) can stay empty: the installer then looks up the car's gateway itself, or keeps the one already
-   stored. **Search** fills the field from the car; an address typed in replaces the stored one. If nothing is found,
-   the log says so and the page answers "Gateway not reachable": type the gateway's IP address (shown e.g. by ISTA or
-   E-Sys) into the field and install again.
-4. Restart iDrive.
+   the iDrive page and for the **Reboot head unit** button) can stay empty: the installer then looks up the car's
+   gateway itself, or keeps the one already stored. **Search** fills the field from the car; an address typed in
+   replaces the stored one. If nothing is found, the log says so and the page answers "Gateway not reachable": type the
+   gateway's IP address (shown e.g. by ISTA or E-Sys) into the field and install again.
+4. Restart iDrive — click **Reboot head unit** (it sends the reset through the car's gateway, also without a password)
+   or hold the power button for about 30 s.
 5. Plug in the phone and open **ConnectedDrive → CarPlay / Android Auto**.
 
 **Update:** run the installer of the new release the same way; settings are kept. **Uninstall** removes exactly the
@@ -58,7 +59,9 @@ python3 nbt_aa_installer.py --cli install
 
 The first line installs paramiko (version 4 no longer supports the NBT's old `ssh-rsa`), the second opens the window,
 the third installs from the terminal (`--gateway <ip>` sets the gateway address, otherwise it is searched);
-`--cli reboot` reboots the head unit (`nbt_reset` through the gateway, as "Restart system"). The `payload/` folder must be next to the script.
+`--cli reboot` reboots the head unit — from the laptop through the gateway (with `--gateway <ip>`, or the gateway is
+searched), or, when no gateway is known, through `nbt_reset` on the head unit over SSH. The `payload/` folder must be
+next to the script.
 
 ## For developers
 
